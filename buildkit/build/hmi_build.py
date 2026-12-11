@@ -140,6 +140,7 @@ def _render(src: Path, spec: dict) -> bool | None:
     last = max([float(s.get("at_s") or 0) for s in shots] or [0])
     log_path = out / "render.log"
     procs: list[subprocess.Popen] = []
+    dproc: subprocess.Popen | None = None
     disp = ":97"
     env = {**os.environ, "DISPLAY": disp, "PLATFORM_RENDER": str(plan),
            "PLATFORM_RENDER_OUT": str(out), "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
@@ -157,8 +158,9 @@ def _render(src: Path, spec: dict) -> bool | None:
                 return None
             daemon = src / r["daemon"]
             if daemon.is_file():
-                procs.append(subprocess.Popen(["dotnet", str(daemon)], cwd=src, env=env,
-                                              stdout=log, stderr=log))
+                dproc = subprocess.Popen(["dotnet", str(daemon)], cwd=src, env=env,
+                                         stdout=log, stderr=log)
+                procs.append(dproc)
             argv = [RENDER_GODOT, "--path", str(src / "ui"), "--rendering-driver", "opengl3",
                     "--display-driver", "x11", "--audio-driver", "Dummy",
                     "--resolution", f"{w}x{h}", "--fixed-fps", "60"]
@@ -167,6 +169,9 @@ def _render(src: Path, spec: dict) -> bool | None:
             g = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, errors="replace", timeout=int(last) + 300)
             text = _ANSI.sub("", g.stdout or "")
+            # Whether the daemon was still running when the screen finished: read before
+            # the finally below stops it.
+            daemon_exit = dproc.poll() if dproc is not None else None
             log.write(text)
     except subprocess.TimeoutExpired:
         print("render: the screen did not finish its shots in time; see out/render/render.log",
@@ -188,10 +193,44 @@ def _render(src: Path, spec: dict) -> bool | None:
         if _SCRIPT_ERROR.match(line):
             nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
             errors.append(line.strip() + (f"  {nxt}" if nxt.startswith("at:") else ""))
+    # The daemon's lines (it writes to the same log as the screen): its fatal errors,
+    # which the build cannot see either -- an exception in the application's code ends the
+    # daemon, and the screen then only shows it gone. "cannot open can0" is the render's
+    # missing bus, not the code: say how to play the devices instead.
+    # Godot's own lines never start with "fatal:" (its are ERROR: / SCRIPT ERROR:).
+    dlines = [_ANSI.sub("", l).rstrip() for l in log_path.read_text(errors="replace").splitlines()]
+    for line in dlines:
+        bare = re.sub(r"^<\d>", "", line)
+        if bare.startswith("fatal: cannot open can"):
+            print(f"render: the daemon has no CAN bus here ({bare[7:]}): play the machine's "
+                  'devices from ui/render.json "devices" so the shots show them', flush=True)
+        elif bare.startswith("fatal:") or bare.startswith("Unhandled exception"):
+            errors.append(f"daemon: {bare}")
+    if daemon_exit not in (None, 0) and not any(e.startswith("daemon:") for e in errors) \
+            and not any("fatal: cannot open can" in l for l in dlines):
+        errors.append(f"daemon: exited with {daemon_exit} during the render (see "
+                      "out/render/render.log)")
+    # A device of the machine that is not played answers nothing in a render: its shots
+    # only show it waiting.
+    quiet = sorted({m.group(1) for l in dlines if (m := re.match(r"(\w+): no reply at ", l))}
+                   - {m.group(1) for l in dlines
+                      if (m := re.match(r"render: (\w+) played from render\.json", l))})
+    if quiet:
+        print(f"render: {', '.join(quiet)} answered nothing (no CAN device in a render): play "
+              'it from ui/render.json "devices" so the shots show it connected, working and '
+              "faulted", flush=True)
     pictures = sorted(p.name for p in out.glob("*.png"))
-    for line in lines:
-        if line.startswith("render: shot"):
-            print(line, flush=True)
+    # Every "render: " line, but a shot's button list only when it differs from the last.
+    last_buttons = None
+    for line in dlines:
+        if not line.startswith("render: "):
+            continue
+        if line.startswith("render: buttons in "):
+            body = line.split(":", 2)[-1]
+            if body == last_buttons:
+                continue
+            last_buttons = body
+        print(line, flush=True)
     calls = [int(m.group(1)) for m in re.finditer(r"render: shot \S+ at [0-9.]+ s, (\d+) draw calls", text)]
     # The host's budget (60 fps) and ceiling, from its measured capacity: each draw call
     # costs ~0.2 ms of the panel's frame (drawcall-bench, 2026-10-22).
@@ -211,8 +250,8 @@ def _render(src: Path, spec: dict) -> bool | None:
               f"{budget} (~{max(calls) * 0.2:.0f} ms of a 16.7 ms frame): {how}", flush=True)
     if errors:
         uniq = list(dict.fromkeys(errors))
-        print(f"render: FAILED -- the screen raised {len(errors)} SCRIPT ERROR(s) "
-              f"({len(uniq)} distinct):", flush=True)
+        print(f"render: FAILED -- {len(errors)} runtime error(s) in the screen (SCRIPT ERROR) "
+              f"or the daemon ({len(uniq)} distinct):", flush=True)
         for e in uniq[:20]:
             print(f"  {e}", flush=True)
         return False
@@ -260,7 +299,7 @@ def main() -> int:
         print("hmi-build: the build failed; nothing was uploaded", flush=True)
         return 1
     if not a.no_render and _render(src, spec) is False:
-        print("hmi-build: the build failed (runtime errors in the screen); nothing was "
+        print("hmi-build: the build failed (runtime errors in the screen or the daemon); nothing was "
               "uploaded", flush=True)
         return 1
 
